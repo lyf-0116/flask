@@ -150,10 +150,23 @@ def test_copy_context_thread(
     executor = futures.ThreadPoolExecutor(max_workers=2)
     request.addfinalizer(lambda: executor.shutdown(cancel_futures=True))
     result: cabc.Iterator[int] | None = None
+    teardown_requests: list[None] = []
+    teardown_appcontexts: list[object] = []
+
+    @app.teardown_request
+    def record_teardown_request(exc: BaseException | None) -> None:
+        teardown_requests.append(None)
+
+    @app.teardown_appcontext
+    def record_teardown_appcontext(exc: BaseException | None) -> None:
+        # The owner's g is still available when teardown runs once.
+        teardown_appcontexts.append(flask.g.get("db"))
 
     @app.route("/")
     def index():
         flask.session["fizz"] = "buzz"
+        flask.g.db = "connection"
+        owner_g = flask.g._get_current_object()
 
         @flask.copy_current_request_context
         def work(n: int) -> int:
@@ -161,10 +174,16 @@ def test_copy_context_thread(
             assert flask.request.path == "/"
             assert flask.request.args["foo"] == "bar"
             assert flask.session["fizz"] == "buzz"
+            # The copy borrows the owner's g instead of creating an empty one.
+            assert flask.g.db == "connection"
+            assert flask.g._get_current_object() is owner_g
             return n
 
         nonlocal result
         result = executor.map(work, range(10))
+
+        # The borrowed contexts must not close the shared request stream.
+        assert flask.request.args["foo"] == "bar"
         return "Hello World!"
 
     rv = client.get(query_string={"foo": "bar"})
@@ -172,6 +191,63 @@ def test_copy_context_thread(
 
     assert result is not None
     assert set(result) == set(range(10))
+
+    # Teardown runs once for the owner, not once per copied context.
+    assert teardown_requests == [None]
+    assert teardown_appcontexts == ["connection"]
+
+
+def test_copy_context_does_not_close_request(
+    request: pytest.FixtureRequest, app: flask.Flask, client: FlaskClient
+) -> None:
+    executor = futures.ThreadPoolExecutor(max_workers=2)
+    request.addfinalizer(lambda: executor.shutdown(cancel_futures=True))
+
+    @app.route("/", methods=["POST"])
+    def index():
+        @flask.copy_current_request_context
+        def work() -> None:
+            # Parsing and reading the body in the task must not close the
+            # shared stream when the borrowed context is popped.
+            assert flask.request.form["name"] == "value"
+
+        future = executor.submit(work)
+        future.result()
+
+        # The parent request can still read the body after the task ends.
+        assert flask.request.form["name"] == "value"
+        return "ok"
+
+    rv = client.post("/", data={"name": "value"})
+    assert rv.text == "ok"
+
+
+def test_copy_context_shares_g_and_skips_teardown(
+    app: flask.Flask,
+) -> None:
+    teardown: list[object] = []
+
+    @app.teardown_appcontext
+    def record_teardown(exc: BaseException | None) -> None:
+        teardown.append(flask.g.get("value"))
+
+    with app.test_request_context() as ctx:
+        flask.g.value = "parent"
+        copied = ctx.copy()
+
+        assert copied._borrowed is True
+        assert copied._owner is ctx
+        assert copied.g is ctx.g
+
+        with copied:
+            assert flask.g.value == "parent"
+            flask.g.value = "changed"
+
+        # Popping the borrowed context does not run teardown or reset g.
+        assert teardown == []
+        assert flask.g.value == "changed"
+
+    assert teardown == ["changed"]
 
 
 def test_session_error_pops_context():

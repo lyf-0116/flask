@@ -162,6 +162,12 @@ def copy_current_request_context(f: F) -> F:
         the data you need when starting the task, rather than using this and
         relying on the context objects.
 
+    The copied context borrows the parent's request, session, and :data:`.g`
+    objects. The task sees the data stored on ``g`` by the parent view, but
+    shares it with the parent and any other tasks. When the copied context is
+    popped, it does not close the request or run teardown functions. The parent
+    context remains the owner and performs all cleanup once when it is popped.
+
     In order to avoid execution switching partially though reading data, either
     read the request body (access ``form``, ``json``, ``data``, etc) before
     starting the task, or use a lock. This can be an issue when using threading,
@@ -186,6 +192,10 @@ def copy_current_request_context(f: F) -> F:
                 ...
             gevent.spawn(do_some_work)
             return 'Regular response'
+
+    .. versionchanged:: 3.2
+        The copied context shares the parent's :data:`.g`, and no longer closes
+        the request or runs teardown functions when it is popped.
 
     .. versionadded:: 0.10
     """
@@ -312,6 +322,23 @@ class AppContext:
         self.g: _AppCtxGlobals = app.app_ctx_globals_class()
         """The global data for this context. Accessed through :data:`.g`."""
 
+        self._owner: AppContext = self
+        """The context that owns the shared data such as :attr:`g` and the
+        request body. A context created with :meth:`copy` borrows these objects
+        instead of creating its own, so it must not close or tear them down.
+        """
+
+        self._borrowed: bool = False
+        """True if this context was created with :meth:`copy`. It shares the
+        request, session, and :attr:`g` objects with its :attr:`_owner`.
+        """
+
+        self._request_teardown_done: bool = False
+        """Whether the owner's request teardown has already run."""
+
+        self._app_teardown_done: bool = False
+        """Whether the owner's app context teardown has already run."""
+
         self.url_adapter: MapAdapter | None = None
         """The URL adapter bound to the request, or the app if not in a request.
         May be ``None`` if binding failed.
@@ -356,16 +383,29 @@ class AppContext:
         """Create a new context with the same data objects as this context. See
         :func:`.copy_current_request_context`.
 
+        The copy borrows the request, session, and :attr:`g` objects rather than
+        creating new ones. The owner context is responsible for closing the
+        request and running teardown functions; the borrowed copy only resets
+        the context variable when it is popped.
+
+        .. versionchanged:: 3.2
+            The copy shares the owner's :attr:`g` instead of creating an empty
+            object, and does not close the request or run teardown functions.
+
         .. versionchanged:: 1.1
             The current session data is used instead of reloading the original data.
 
         .. versionadded:: 0.10
         """
-        return self.__class__(
+        ctx = self.__class__(
             self.app,
             request=self._request,
             session=self._session,
         )
+        ctx.g = self.g
+        ctx._owner = self._owner
+        ctx._borrowed = True
+        return ctx
 
     @property
     def request(self) -> Request:
@@ -459,6 +499,11 @@ class AppContext:
         :param exc: An unhandled exception that was raised while the context was
             active. Passed to teardown functions.
 
+        .. versionchanged:: 3.2
+            A borrowed context created with :meth:`copy` only resets the
+            context variable when popped. It does not close the request or run
+            teardown functions, since those are owned by the original context.
+
         .. versionchanged:: 0.9
             Added the ``exc`` argument.
         """
@@ -481,6 +526,13 @@ class AppContext:
         self._push_count -= 1
 
         if self._push_count > 0:
+            return
+
+        # A borrowed context shares the request and g with its owner. Only the
+        # owner is allowed to close them and run the teardown functions.
+        if self._borrowed:
+            _cv_app.reset(self._cv_token)
+            self._cv_token = None
             return
 
         collect_errors = _CollectErrors()

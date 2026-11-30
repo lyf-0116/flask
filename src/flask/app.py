@@ -1493,6 +1493,12 @@ class Flask(App):
         .. versionchanged:: 0.9
             Added the ``exc`` argument.
         """
+        owner = ctx._owner
+
+        if owner._request_teardown_done:
+            return
+
+        owner._request_teardown_done = True
         collect_errors = _CollectErrors()
 
         for name in chain(ctx.request.blueprints, (None,)):
@@ -1528,6 +1534,12 @@ class Flask(App):
 
         .. versionadded:: 0.9
         """
+        owner = ctx._owner
+
+        if owner._app_teardown_done:
+            return
+
+        owner._app_teardown_done = True
         collect_errors = _CollectErrors()
 
         for func in reversed(self.teardown_appcontext_funcs):

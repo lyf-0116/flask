@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   A context created by :func:`copy_current_request_context` now borrows the
+    parent context's ``g`` instead of creating an empty object. When the
+    borrowed context is popped, it no longer closes the shared request stream
+    or runs teardown functions. The parent context remains the owner and runs
+    each teardown function once when it is popped.
 
 
 Version 3.1.3
