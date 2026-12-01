@@ -30,6 +30,13 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   When an ``after_request`` callback raises while finalizing a request, the
+    error is handled as a 500 and the request is finalized again on the same
+    context. The after-request chain now resumes from the callback that had
+    not run yet instead of restarting, so callbacks with side effects (such as
+    audit logging) run once. Headers attached before the failure are carried
+    onto the 500 response, the session is saved once, and the
+    ``request_finished`` signal is sent once.
 
 
 Version 3.1.3

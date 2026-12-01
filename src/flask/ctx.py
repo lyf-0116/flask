@@ -21,6 +21,7 @@ if t.TYPE_CHECKING:
     from .app import Flask
     from .sessions import SessionMixin
     from .wrappers import Request
+    from .wrappers import Response
 
 
 # a singleton sentinel value for parameter defaults
@@ -321,6 +322,33 @@ class AppContext:
         self._session: SessionMixin | None = session
         self._flashes: list[tuple[str, str]] | None = None
         self._after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
+        self._after_request_index: int = 0
+        """The number of after-request callbacks already dispatched while
+        finalizing this request, indexing the ordered chain run by
+        :meth:`Flask.process_response`. The cursor is stored on the context
+        so that if finalization is retried after a callback raises (the
+        exception is handled as a 500 and ``finalize_request`` runs again),
+        the chain resumes after the callbacks that already ran instead of
+        starting over and executing side effects twice.
+        """
+
+        self._after_request_response: Response | None = None
+        """The response the after-request chain is currently producing. It is
+        kept on the context across repeated finalization calls so that headers
+        attached by callbacks which ran before an interruption are carried
+        onto the response used for the error response.
+        """
+
+        self._session_saved: bool = False
+        """Whether :meth:`SessionInterface.save_session` has already run for
+        this request. Session persistence is a single finalization step and
+        must not be repeated when finalization is retried.
+        """
+
+        self._request_finished_sent: bool = False
+        """Whether the :data:`request_finished` signal has already been sent
+        for this request. The signal is a single finalization step.
+        """
 
         try:
             self.url_adapter = app.create_url_adapter(self._request)

@@ -1078,9 +1078,11 @@ class Flask(App):
         response = self.make_response(rv)
         try:
             response = self.process_response(ctx, response)
-            request_finished.send(
-                self, _async_wrapper=self.ensure_sync, response=response
-            )
+            if not ctx._request_finished_sent:
+                ctx._request_finished_sent = True
+                request_finished.send(
+                    self, _async_wrapper=self.ensure_sync, response=response
+                )
         except Exception:
             if not from_error_handler:
                 raise
@@ -1454,17 +1456,49 @@ class Flask(App):
         .. versionchanged:: 0.5
             Functions are called in reverse order of registration.
 
+        .. versionchanged:: 3.2
+            The chain progress is tracked on the context. If this is called
+            again for the same request after a callback raised and the error
+            was handled as a 500, the chain resumes after the callbacks that
+            already ran instead of running them again. Headers from the
+            interrupted response are carried onto the new response, and the
+            session is saved at most once.
+
         """
-        for func in ctx._after_request_functions:
-            response = self.ensure_sync(func)(response)
+        carried_response = ctx._after_request_response
+
+        if carried_response is not None and carried_response is not response:
+            # Finalization was retried with a fresh error response. Carry the
+            # headers accumulated by callbacks that already ran onto it,
+            # without replacing the error response's own content headers.
+            for key in set(carried_response.headers.keys()):
+                if key not in response.headers:
+                    response.headers.setlist(key, carried_response.headers.getlist(key))
+
+        ctx._after_request_response = response
+
+        callbacks: list[ft.AfterRequestCallable[t.Any]] = list(
+            ctx._after_request_functions
+        )
 
         for name in chain(ctx.request.blueprints, (None,)):
             if name in self.after_request_funcs:
-                for func in reversed(self.after_request_funcs[name]):
-                    response = self.ensure_sync(func)(response)
+                callbacks.extend(reversed(self.after_request_funcs[name]))
 
-        if not self.session_interface.is_null_session(ctx._get_session()):
-            self.session_interface.save_session(self, ctx._get_session(), response)
+        while ctx._after_request_index < len(callbacks):
+            callback = callbacks[ctx._after_request_index]
+            # Advance before invoking so a callback that raises is marked as
+            # having run; it must not be executed again when finalization is
+            # resumed, which would duplicate its side effects.
+            ctx._after_request_index += 1
+            response = self.ensure_sync(callback)(response)
+            ctx._after_request_response = response
+
+        if not ctx._session_saved:
+            ctx._session_saved = True
+
+            if not self.session_interface.is_null_session(ctx._get_session()):
+                self.session_interface.save_session(self, ctx._get_session(), response)
 
         return response
 
